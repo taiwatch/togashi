@@ -14,6 +14,9 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=M+PLUS+Rounded+1c:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 
+  <!-- Supabase SDK -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+
   <!-- 二次元バーコード読み取り -->
   <script src="https://unpkg.com/html5-qrcode"></script>
 
@@ -26,7 +29,7 @@
   <script src="https://unpkg.com/leaflet-routing-machine@3.2.12/dist/leaflet-routing-machine.js"></script>
 
   <style>
-    * {
+    *, *::before, *::after {
       box-sizing: border-box;
       -webkit-tap-highlight-color: transparent;
     }
@@ -931,6 +934,26 @@
   </nav>
 
   <script>
+    // ==================================================
+    // Supabase 接続設定（admin.html と共通の新しいDB）
+    // ==================================================
+
+    const SUPABASE_URL = 'https://nuntyncpkqqhcqqqfaxn.supabase.co';
+    const SUPABASE_ANON_KEY = 'sb_publishable_ipPJ9cXrvU4Lg33Gn99q6w_TMq7pFzu';
+    const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+    // 端末ごとのユーザーIDを取得または自動発行
+    function getOrCreateUserId() {
+      let uid = localStorage.getItem('togashi_user_id');
+      if (!uid) {
+        uid = 'user_' + Math.random().toString(36).substring(2, 8);
+        localStorage.setItem('togashi_user_id', uid);
+      }
+      return uid;
+    }
+
+    const currentUserId = getOrCreateUserId();
+
 
     // ==================================================
     // ポイント
@@ -962,19 +985,87 @@
 
 
     // ==================================================
-    // 使用できる二次元バーコード
+    // 使用できる二次元バーコード と スポット名の対応表
     // ==================================================
 
-    const validCodes = [
-      'togashi1',
-      'togashi2',
-      'togashi3',
-      'togashi4',
-      'togashi5',
-      'togashi6',
-      'togashi7',
-      'togashi8'
-    ];
+    const codeToSpotName = {
+      togashi1: '富樫館跡',
+      togashi2: '守護所・富樫館跡',
+      togashi3: '布市神社',
+      togashi4: '大乗寺跡',
+      togashi5: '野々市市郷土資料館・ふるさと歴史館',
+      togashi6: '高尾城跡',
+      togashi7: '伝燈寺',
+      togashi8: '御廟谷'
+    };
+
+    const spotNameToCode = Object.fromEntries(
+      Object.entries(codeToSpotName).map(([code, name]) => [name, code])
+    );
+
+    const validCodes = Object.keys(codeToSpotName);
+
+
+    // ==================================================
+    // Supabase との双方向同期処理
+    // ==================================================
+
+    // 1. スキャン・クイズ・景品交換の履歴を Supabase へ送信
+    async function sendLogToSupabase(spotName, pointDelta) {
+      const { error } = await supabaseClient
+        .from('scan_logs')
+        .insert([
+          {
+            user_id: currentUserId,
+            spot_name: spotName,
+            points: pointDelta
+          }
+        ]);
+
+      if (error) {
+        console.error('Supabase送信エラー:', error.message);
+      }
+    }
+
+    // 2. Supabase から自分の最新状態を取得して画面に反映（admin.htmlでのリセット・削除も同期）
+    async function syncWithSupabase() {
+      const { data, error } = await supabaseClient
+        .from('scan_logs')
+        .select('spot_name, points')
+        .eq('user_id', currentUserId);
+
+      if (error) {
+        console.error('Supabase同期エラー:', error.message);
+        return;
+      }
+
+      const rows = data || [];
+
+      // DB上の合計ポイントを再計算
+      points = rows.reduce((sum, row) => sum + (row.points || 0), 0);
+      if (points < 0) points = 0;
+
+      // DB上の獲得済みスポットを再構築
+      const syncedCodes = new Set();
+      rows.forEach(row => {
+        const mappedCode = spotNameToCode[row.spot_name];
+        if (mappedCode) {
+          syncedCodes.add(mappedCode);
+        }
+      });
+      scannedCodes = syncedCodes;
+
+      // 管理画面側で全リセット（0件）にされた場合はクイズ進捗もクリア
+      if (rows.length === 0) {
+        quizAnsweredQuestions.clear();
+        quizCorrectQuestions.clear();
+        saveQuizProgress();
+      }
+
+      localStorage.setItem('points', points);
+      localStorage.setItem('scannedCodes', JSON.stringify([...scannedCodes]));
+      updatePoints();
+    }
 
 
     // ==================================================
@@ -1202,6 +1293,10 @@
 
         }, 100);
 
+      }
+
+      if (screenName === 'home' || screenName === 'points' || screenName === 'rewards') {
+        syncWithSupabase();
       }
 
       updatePoints();
@@ -1517,7 +1612,7 @@
     // 二次元バーコード読み取り
     // ==================================================
 
-    function onScanSuccess(decodedText) {
+    async function onScanSuccess(decodedText) {
 
       console.log('読み取った内容：', decodedText);
 
@@ -1559,7 +1654,7 @@
       // ポイント加算
       points += earnedPoints;
 
-      // 保存
+      // ローカル保存
       localStorage.setItem('points', points);
 
       localStorage.setItem(
@@ -1570,9 +1665,14 @@
       // ポイントと達成率を更新
       updatePoints();
 
+      const spotName = codeToSpotName[code] || code;
+
       document.getElementById('cameraMessage').textContent =
-        code + ' の読み取り成功！ ' +
+        spotName + '（' + code + '）の読み取り成功！ ' +
         earnedPoints + 'ポイント獲得しました！ クイズに1回回答できます。';
+
+      // Supabase へ送信して管理者画面と同期
+      await sendLogToSupabase(spotName, earnedPoints);
 
       setTimeout(function() {
         scanProcessing = false;
@@ -1688,7 +1788,7 @@
 
       let html =
         '<div class="quiz-progress">第' + (currentIndex + 1) + '問 / 全' +
-        quizQuestions.length + '問　｜　正解で3ポイント</div>' +
+        quizQuestions.length + '問 ｜ 正解で3ポイント</div>' +
         '<p>未使用の回答権：' + availableAnswers + '回</p>' +
         '<p class="quiz-question">' + question.question + '</p>' +
         '<div class="quiz-options">';
@@ -1710,7 +1810,7 @@
       });
     }
 
-    function answerQuizQuestion(questionIndex, selectedIndex) {
+    async function answerQuizQuestion(questionIndex, selectedIndex) {
       const question = quizQuestions[questionIndex];
 
       if (!question || quizAnsweredQuestions.has(question.id)) {
@@ -1732,6 +1832,8 @@
         quizCorrectQuestions.add(question.id);
         points += 3;
         localStorage.setItem('points', points);
+        // クイズ正解ポイントも Supabase へ同期
+        await sendLogToSupabase('歴史クイズ正解（第' + (questionIndex + 1) + '問）', 3);
       }
 
       saveQuizProgress();
@@ -1769,7 +1871,7 @@
     // 景品交換
     // ==================================================
 
-    function exchangeReward(rewardName, requiredPoints) {
+    async function exchangeReward(rewardName, requiredPoints) {
 
       const message =
         document.getElementById('exchangeMessage');
@@ -1804,6 +1906,9 @@
 
       message.textContent =
         rewardName + 'と交換しました！';
+
+      // 景品交換の消費ポイントも Supabase に記録してランキング合計と一致させる
+      await sendLogToSupabase('景品交換：' + rewardName, -requiredPoints);
 
     }
 
@@ -2193,12 +2298,12 @@
 
 
     // ==================================================
-    // リセット機能
+    // リセット機能（Supabase側も同時にリセット）
     // ==================================================
 
     document.getElementById('resetButton').addEventListener(
       'click',
-      function() {
+      async function() {
 
         const result = confirm(
           'ポイント、二次元バーコードの読み取り履歴、クイズの回答履歴、景品交換履歴をすべてリセットします。よろしいですか？'
@@ -2219,6 +2324,12 @@
         localStorage.removeItem('exchangeHistory');
         localStorage.removeItem('quizAnsweredQuestions');
         localStorage.removeItem('quizCorrectQuestions');
+
+        // Supabase 上の自分のログも削除
+        await supabaseClient
+          .from('scan_logs')
+          .delete()
+          .eq('user_id', currentUserId);
 
         // ポイントと達成率を更新
         updatePoints();
@@ -2242,6 +2353,7 @@
 
     updatePoints();
     updateHistory();
+    syncWithSupabase();
 
     // 最初は外カメラ
     document.getElementById('backCameraBtn').disabled = true;
